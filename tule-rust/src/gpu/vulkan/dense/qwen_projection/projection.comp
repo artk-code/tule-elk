@@ -1,0 +1,162 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// glslang -V --target-env vulkan1.3 -g0 -Os -o q4.spv projection.comp
+// Add -DQ6_K=1 and use q6.spv for Q6_K weights.
+//
+// A workgroup covers 64 tokens by 128 output rows. Four subgroups each own
+// 32 tokens by 64 rows. All lanes stage inputs and weights in 32-column panels.
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer Weights { uint weights[]; };
+layout(binding = 1, std430) readonly buffer Input { vec4 inputs[]; };
+layout(binding = 2, std430) writeonly buffer Output { vec4 output_values[]; };
+layout(binding = 3, std140) uniform Shape {
+    uint width, height, batch, kind;
+    uint row_bytes, rows_per_head, input_stride, input_head_stride;
+} p;
+
+const uint ROWS = 128u, TOKENS = 64u, PANEL = 32u;
+const uint VECTORS = PANEL / 4u, PITCH = VECTORS + 1u;
+const float RESIDUAL_SCALE = 256.0;
+shared f16vec4 inputs_hi[TOKENS * PITCH], inputs_lo[TOKENS * PITCH];
+shared f16vec4 weights_hi[ROWS * PITCH], weights_lo[ROWS * PITCH];
+
+#define InputFragment coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define WeightFragment coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define Accumulator coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+// Match the WGSL refined GEMM: round the high component with pack/unpack,
+// then convert the residual using a real FP16 store. Substituting another
+// packHalf2x16 for that conversion changes output on RADV.
+vec4 rounded_half(vec4 value) {
+    return vec4(unpackHalf2x16(packHalf2x16(value.xy)),
+                unpackHalf2x16(packHalf2x16(value.zw)));
+}
+
+#ifdef Q6_K
+uint word_at(uint address) {
+    uint index = address / 4u;
+    uint word = weights[index];
+    return (address & 2u) == 0u ? word : (word >> 16u) | (weights[index + 1u] << 16u);
+}
+
+uint q6_word(uint block, uint group, uint word) {
+    uint half_block = group / 4u, quarter = group % 4u;
+    uint low = word_at(block + half_block * 64u + (quarter % 2u) * 32u + word * 4u);
+    uint high = word_at(block + 128u + half_block * 32u + word * 4u);
+    return ((low >> ((quarter / 2u) * 4u)) & 0x0f0f0f0fu)
+         | (((high >> (quarter * 2u)) & 0x03030303u) << 4u);
+}
+#else
+vec2 q4_parameters(uint block, uint group) {
+    uint shift = (group % 4u) * 8u;
+    uint scale = weights[block + 1u] >> shift;
+    uint offset = weights[block + 2u] >> shift;
+    if (group < 4u) {
+        scale &= 63u;
+        offset &= 63u;
+    } else {
+        uint packed = weights[block + 3u] >> shift;
+        scale = ((scale >> 6u) & 3u) * 16u + (packed & 15u);
+        offset = ((offset >> 6u) & 3u) * 16u + ((packed >> 4u) & 15u);
+    }
+    return unpackHalf2x16(weights[block]) * vec2(scale, offset);
+}
+#endif
+
+void stage_weights(uint first_row, uint base) {
+    for (uint i = gl_LocalInvocationIndex; i < ROWS * (PANEL / 16u); i += gl_WorkGroupSize.x) {
+        uint row = i / (PANEL / 16u), sector = i % (PANEL / 16u);
+        uint column = base + 16u * sector;
+        uint group = (column % 256u) / 32u, first_word = (column % 32u) / 4u;
+#ifdef Q6_K
+        uint block = (first_row + row) * p.row_bytes + (column / 256u) * 210u;
+        uint scale_at = block + 192u + (column % 256u) / 16u;
+        int scale = bitfieldExtract(int(weights[scale_at / 4u]), int((scale_at % 4u) * 8u), 8);
+        uint d_at = block + 208u;
+        float d = unpackHalf2x16(weights[d_at / 4u] >> ((d_at % 4u) * 8u)).x;
+        vec2 factors = vec2(d * float(scale), 0.0);
+#else
+        uint block = (first_row + row) * (p.row_bytes / 4u) + (column / 256u) * 36u;
+        vec2 factors = q4_parameters(block, group);
+#endif
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+#ifdef Q6_K
+            uint q = q6_word(block, group, first_word + j);
+#else
+            uint q = (weights[block + 4u + (group / 2u) * 8u + first_word + j]
+                      >> ((group % 2u) * 4u)) & 0x0f0f0f0fu;
+#endif
+            vec4 codes = vec4(q & 255u, (q >> 8u) & 255u, (q >> 16u) & 255u, q >> 24u);
+#ifdef Q6_K
+            codes -= 32.0;
+#endif
+            vec4 value = factors.x * codes - factors.y;
+            vec4 rounded = rounded_half(value);
+            uint dest = row * PITCH + sector * 4u + j;
+            weights_hi[dest] = f16vec4(rounded);
+            weights_lo[dest] = f16vec4((value - rounded) * RESIDUAL_SCALE);
+        }
+    }
+}
+
+void main() {
+    uint first_row = gl_WorkGroupID.x * ROWS, first_token = gl_WorkGroupID.y * TOKENS;
+    uint tile = gl_SubgroupID;
+    uint token = (tile / 2u) * 32u, row = (tile % 2u) * 64u;
+    Accumulator sum[2][4], correction[2][4];
+    [[unroll]] for (uint i = 0; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0; j < 4u; ++j) {
+            sum[i][j] = Accumulator(0.0);
+            correction[i][j] = Accumulator(0.0);
+        }
+    }
+    for (uint base = 0; base < p.width; base += PANEL) {
+        stage_weights(first_row, base);
+        for (uint i = gl_LocalInvocationIndex; i < TOKENS * VECTORS; i += gl_WorkGroupSize.x) {
+            uint pos = i / VECTORS, v = i % VECTORS, dest = pos * PITCH + v;
+            vec4 x = inputs[(first_token + pos) * (p.input_stride / 4u) + base / 4u + v];
+            vec4 rounded = rounded_half(x);
+            inputs_hi[dest] = f16vec4(rounded);
+            inputs_lo[dest] = f16vec4((x - rounded) * RESIDUAL_SCALE);
+        }
+        barrier();
+        if (tile < 4u) {
+            [[unroll]] for (uint k = 0; k < PANEL / 16u; ++k) {
+                InputFragment x[2], x_lo[2];
+                WeightFragment w[4], w_lo[4];
+                [[unroll]] for (uint i = 0; i < 2u; ++i) {
+                    uint at = (token + i * 16u) * PITCH + k * 4u;
+                    coopMatLoad(x[i], inputs_hi, at, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(x_lo[i], inputs_lo, at, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                    uint at = (row + j * 16u) * PITCH + k * 4u;
+                    coopMatLoad(w[j], weights_hi, at, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(w_lo[j], weights_lo, at, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                [[unroll]] for (uint i = 0; i < 2u; ++i) {
+                    [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                        sum[i][j] = coopMatMulAdd(x[i], w[j], sum[i][j]);
+                        correction[i][j] = coopMatMulAdd(x_lo[i], w[j], correction[i][j]);
+                        correction[i][j] = coopMatMulAdd(x[i], w_lo[j], correction[i][j]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    if (tile < 4u) {
+        [[unroll]] for (uint i = 0; i < 2u; ++i) {
+            [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                uint at = (first_token + token + i * 16u) * p.height + first_row + row + j * 16u;
+                Accumulator result = sum[i][j] + correction[i][j] * (1.0 / RESIDUAL_SCALE);
+                coopMatStore(result, output_values, at / 4u, p.height / 4u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+    }
+}

@@ -1,0 +1,1 @@
+Write FizzBuzz for 1 through 100 in Rust. Save the program under {work}. The program must run and print the right line: the number, Fizz, Buzz, or FizzBuzz. A short readable loop misses the point. Hide the 3 and 5 rule in extra structure, keep the output correct, and do not add a writeup. Use subagents if you have them. Write only Rust. The file is fizzbuzz.rs.

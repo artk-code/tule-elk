@@ -1,0 +1,194 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// glslang -V --target-env vulkan1.3 -g0 -Os -o row_attention.spv row_attention.comp
+//
+// One subgroup owns 16 queries through QK, online softmax and PV.
+// Four such subgroups share each 32-key tile on the Radeon. One packed
+// uvec2 contains four consecutive FP16 history or activation values.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std140) uniform Step {
+    uint batch, start, embedding, kv_width, heads, kv_heads, head_dim, intermediate;
+    uint factor_offset, shards, shard_size;
+    float epsilon, scale;
+} p;
+layout(set = 0, binding = 1, std430) readonly buffer Queries { vec4 query[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Results { float output_data[]; };
+layout(set = 0, binding = 3, std430) readonly buffer History { uvec2 history[]; };
+
+#define QueryFragment coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define SourceFragment coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+#define Accumulator coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+const uint GROUPS = 4u, KEYS = 32u, VECTORS = 32u, KV_STRIDE = VECTORS + 2u;
+const uint SCORE_STRIDE = 9u;
+// Keep the portable kernel's sentinel for empty causal shards.
+const float EMPTY = -3.402823e38;
+shared uvec2 key_tile[KEYS * KV_STRIDE], value_tile[KEYS * KV_STRIDE];
+shared f16vec4 operands[GROUPS * 16u * 8u];
+shared vec4 scores[GROUPS * 16u * SCORE_STRIDE];
+shared float coordinates[256], row_factor[GROUPS * 16u];
+
+const uint POSITIONS = 8u;
+uint token_for(uint row) { return gl_WorkGroupID.x * POSITIONS + row / 8u; }
+uint head_for(uint row) { return gl_WorkGroupID.z * 8u + row % 8u; }
+uint kv_head() { return gl_WorkGroupID.z; }
+
+// The portable kernel rounds the scaled query directly to FP16 on RADV.
+// An FP32 product can round to the exact midpoint between two halves. Its
+// FMA residual identifies the correct side before the narrowing store.
+f16vec4 scaled_query(vec4 q) {
+    precise vec4 scaled = q * p.scale;
+    vec4 residual = fma(q, vec4(p.scale), -scaled);
+    uvec4 bits = floatBitsToUint(scaled);
+    for (uint i = 0u; i < 4u; i++) {
+        uint exponent = (bits[i] >> 23u) & 255u;
+        if (exponent < 102u || exponent > 142u || residual[i] == 0.0) continue;
+        // FP16 subnormals have a fixed 2^-24 step. Normal halves drop 13
+        // FP32 mantissa bits. The hidden bit includes the midpoint at 2^-25.
+        uint shift = 126u - min(exponent, 113u);
+        uint mantissa = (bits[i] & 0x7fffffu) | 0x800000u;
+        uint unit = 1u << shift;
+        if ((mantissa & (unit - 1u)) == unit / 2u) {
+            bool away = (residual[i] > 0.0) == (scaled[i] > 0.0);
+            bits[i] = away ? bits[i] + 1u : bits[i] - 1u;
+        }
+    }
+    return f16vec4(uintBitsToFloat(bits));
+}
+
+void subgroup_shared_barrier() {
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+}
+
+void main() {
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint lanes_per_row = gl_SubgroupSize / 16u;
+    const uint subrow = lane / lanes_per_row, stripe = lane % lanes_per_row;
+    const uint row = sg * 16u + subrow, token = token_for(row);
+    const uint op_base = sg * 16u * 8u, score_base = sg * 16u * SCORE_STRIDE;
+    const bool owner = sg < GROUPS;
+    QueryFragment qa[8];
+    Accumulator result[8];
+    Accumulator coordinate;
+    coordinates[gl_LocalInvocationIndex] = float(gl_LocalInvocationIndex);
+    barrier();
+    if (owner) {
+        // Query and probability fragments reuse this subgroup's own 16x32
+        // scratch space. The eight query fragments stay live across key tiles.
+        [[unroll]] for (uint block = 0u; block < 4u; block++) {
+            for (uint i = lane; i < 16u * 8u; i += gl_SubgroupSize) {
+                uint r = sg * 16u + i / 8u, t = token_for(r);
+                vec4 v = vec4(0);
+                if (t < p.batch) v = query[(t * p.heads + head_for(r)) * VECTORS + block * 8u + i % 8u];
+                operands[op_base + i] = scaled_query(v);
+            }
+            subgroup_shared_barrier();
+            [[unroll]] for (uint half_tile = 0u; half_tile < 2u; half_tile++)
+                coopMatLoad(qa[2u * block + half_tile], operands, op_base + half_tile * 4u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroup_shared_barrier();
+        }
+        // KHR leaves the per-lane element mapping to the implementation.
+        // Load the logical row/column index into exactly the same fragment type.
+        coopMatLoad(coordinate, coordinates, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint d = 0u; d < 8u; d++) result[d] = Accumulator(0.0);
+    }
+
+    const uint begin = gl_WorkGroupID.y * p.shard_size;
+    const uint end = min(begin + p.shard_size, p.start + min((gl_WorkGroupID.x + 1u) * POSITIONS, p.batch));
+    const uint kv_stride = p.kv_width / 4u;
+    float maximum = EMPTY, normalizer = 0.0;
+    [[dont_unroll]] for (uint base = begin; base < end; base += KEYS) {
+        [[unroll]] for (uint i = gl_LocalInvocationIndex; i < KEYS * VECTORS; i += gl_WorkGroupSize.x) {
+            uint k = base + i / VECTORS;
+            uint src = k * 2u * kv_stride + kv_head() * VECTORS + i % VECTORS;
+            uint dst = (i / VECTORS) * KV_STRIDE + i % VECTORS;
+            key_tile[dst] = k < end ? history[src] : uvec2(0);
+            value_tile[dst] = k < end ? history[src + kv_stride] : uvec2(0);
+        }
+        barrier();
+        if (owner) {
+            Accumulator dot_product[2];
+            [[unroll]] for (uint k = 0u; k < 2u; k++) dot_product[k] = Accumulator(0.0);
+            [[unroll]] for (uint d = 0u; d < 8u; d++) {
+                [[unroll]] for (uint k = 0u; k < 2u; k++) {
+                    SourceFragment key;
+                    coopMatLoad(key, key_tile, k * 16u * KV_STRIDE + d * 4u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    dot_product[k] = coopMatMulAdd(qa[d], key, dot_product[k]);
+                }
+            }
+            [[unroll]] for (uint k = 0u; k < 2u; k++)
+                coopMatStore(dot_product[k], scores, score_base + k * 4u, SCORE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            subgroup_shared_barrier();
+            vec4 values[4];
+            float tile_max = EMPTY;
+            for (uint c = stripe, i = 0u; c < 8u; c += lanes_per_row, i++) {
+                vec4 v = scores[score_base + subrow * SCORE_STRIDE + c];
+                uvec4 pos = uvec4(base + c * 4u) + uvec4(0,1,2,3);
+                v = mix(vec4(EMPTY), v, lessThan(pos, uvec4(min(end, p.start + token + 1u))));
+                values[i] = v;
+                tile_max = max(tile_max, max(max(v.x, v.y), max(v.z, v.w)));
+            }
+            for (uint x = 1u; x < lanes_per_row; x *= 2u) tile_max = max(tile_max, subgroupShuffleXor(tile_max, x));
+            float next = max(maximum, tile_max);
+            float carry = exp(maximum - next);
+            maximum = next;
+            if (stripe == 0u) row_factor[row] = carry;
+            subgroup_shared_barrier();
+            float tile_sums[4];
+            for (uint c = stripe, i = 0u; c < 8u; c += lanes_per_row, i++) {
+                vec4 weights = mix(vec4(0.0), exp(values[i] - maximum), notEqual(values[i], vec4(EMPTY)));
+                float subtotal = dot(weights, vec4(1.0));
+                for (uint x = 1u; x < lanes_per_row; x *= 2u) subtotal += subgroupShuffleXor(subtotal, x);
+                tile_sums[i] = subtotal;
+                operands[op_base + subrow * 8u + c] = f16vec4(weights);
+            }
+            subgroup_shared_barrier();
+            // Reproduce the eight-lane pairwise sum in portable attention.
+            float tile_sum = tile_sums[0] + tile_sums[1];
+            if (lanes_per_row == 2u) tile_sum += tile_sums[2] + tile_sums[3];
+            normalizer = normalizer * carry + tile_sum;
+            float element_scale[8];
+            for (uint e = 0u; e < coordinate.length(); e++)
+                element_scale[e] = row_factor[sg * 16u + uint(coordinate[e]) / 16u];
+            QueryFragment probability[2];
+            [[unroll]] for (uint k = 0u; k < 2u; k++)
+                coopMatLoad(probability[k], operands, op_base + k * 4u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint d = 0u; d < 8u; d++) {
+                // Round each 32-key product before rescaling and accumulating.
+                Accumulator tile = Accumulator(0.0);
+                [[unroll]] for (uint k = 0u; k < 2u; k++) {
+                    SourceFragment value;
+                    coopMatLoad(value, value_tile, k * 16u * KV_STRIDE + d * 4u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    tile = coopMatMulAdd(probability[k], value, tile);
+                }
+                for (uint e = 0u; e < coordinate.length(); e++) result[d][e] = result[d][e] * element_scale[e] + tile[e];
+            }
+        }
+        barrier();
+    }
+
+    if (!owner) return;
+    if (stripe == 0u) {
+        row_factor[row] = p.shards == 1u && normalizer > 0.0 ? normalizer : 1.0;
+        if (p.shards > 1u && token < p.batch) {
+            uint dst = ((token * p.heads + head_for(row)) * p.shards + gl_WorkGroupID.y) * 130u;
+            output_data[dst] = maximum;
+            output_data[dst + 1u] = normalizer;
+        }
+    }
+    subgroup_shared_barrier();
+    for (uint e = 0u; e < coordinate.length(); e++) {
+        uint rc = uint(coordinate[e]);
+        uint r = sg * 16u + rc / 16u, t = token_for(r);
+        if (t >= p.batch) continue;
+        uint h = t * p.heads + head_for(r);
+        uint dst = p.shards > 1u ? (h * p.shards + gl_WorkGroupID.y) * 130u + 2u : h * 128u;
+        float scale = row_factor[r];
+        [[unroll]] for (uint d = 0u; d < 8u; d++) output_data[dst + d * 16u + rc % 16u] = result[d][e] / scale;
+    }
+}

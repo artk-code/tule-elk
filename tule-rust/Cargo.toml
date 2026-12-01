@@ -1,0 +1,94 @@
+[package]
+name = "tule-rust"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93"
+license = "MIT"
+description = "Native Rust inference for dense, mixture-of-experts and looped GGUF text models with streaming APIs"
+
+[[bin]]
+name = "tule"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+bytemuck = { version = "1", optional = true }
+fancy-regex = "0.13"
+half = "2"
+jsonschema = { version = "=0.60.2", default-features = false }
+llguidance = { version = "=1.9.1", default-features = false, features = ["lark"] }
+minijinja = { version = "2", features = ["json", "preserve_order"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+matrixmultiply = "0.3"
+rand = { version = "0.9", features = ["small_rng"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tiktoken-rs = "0.7"
+toktrie = "=1.9.1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[features]
+default = []
+aws-sigv4 = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-sigv4", "dep:http", "dep:reqwest"]
+gpu-vulkan = ["dep:bytemuck", "dep:wgpu", "dep:pollster", "dep:ash", "dep:libc", "dep:tuleelk-vulkan-command-mirror"]
+gpu-drivers = ["dep:libloading"]
+
+[dependencies.tuleelk-vulkan-command-mirror]
+path = "crates/vulkan-command-mirror"
+optional = true
+
+[dependencies.ash]
+version = "0.38"
+optional = true
+default-features = false
+
+[target.'cfg(target_os = "linux")'.dependencies.libc]
+version = "0.2"
+optional = true
+
+[dependencies.libloading]
+version = "0.8"
+optional = true
+
+[dependencies.wgpu]
+version = "=30.0.1"
+optional = true
+default-features = false
+features = ["std", "wgsl", "vulkan", "vulkan-portability"]
+
+[dependencies.pollster]
+version = "0.4"
+optional = true
+
+[dependencies.reqwest]
+version = "0.12"
+optional = true
+default-features = false
+features = ["rustls-tls", "stream"]
+
+[dependencies.aws-config]
+version = "=1.8.18"
+optional = true
+
+[dependencies.aws-credential-types]
+version = "=1.2.14"
+optional = true
+
+[dependencies.aws-sigv4]
+version = "=1.4.5"
+optional = true
+
+[dependencies.http]
+version = "1"
+optional = true
+
+[[example]]
+name = "inkling_decode_replay"
+required-features = ["gpu-vulkan"]
+
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }

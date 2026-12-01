@@ -1,0 +1,114 @@
+{
+  "source": "llama.cpp ggml/src/ggml-quants.c dequantize_row_*",
+  "library_sha256": "761d87653b87a198d0957f7c29164a625977a0c9e9c5f2a78ef654dea7479403",
+  "generator": "generate.py; Python stdlib ctypes; fixed seed 0x7e1ee1c",
+  "finite_fp16_scale_bits": [
+    13312,
+    47104,
+    0,
+    32768,
+    1,
+    32769,
+    1024,
+    31743,
+    64511,
+    13653,
+    48128,
+    15872,
+    16640,
+    51456,
+    15360
+  ],
+  "rows": 5,
+  "blocks_per_row": 3,
+  "formats": [
+    {
+      "kind": 2,
+      "name": "Q4_0",
+      "width": 96,
+      "elements_per_block": 32,
+      "bytes_per_block": 18,
+      "encoded": "q4_0.bin",
+      "expected": "q4_0.f32le",
+      "encoded_sha256": "c46c2fb1abea34647c52085972232d682a8e91c6ba73acfb36c3da95ec444795",
+      "expected_sha256": "9e200437048ad6cc50cac120f65c6439dad6823622f1918a7b67aeb0102329f1"
+    },
+    {
+      "kind": 3,
+      "name": "Q4_1",
+      "width": 96,
+      "elements_per_block": 32,
+      "bytes_per_block": 20,
+      "encoded": "q4_1.bin",
+      "expected": "q4_1.f32le",
+      "encoded_sha256": "d03fce16472baebeb629d7b1a8b7a380597c3c7540704ad656ad97303da0e47c",
+      "expected_sha256": "5a072fc0d8cafc0ed1b99d6512107c6d9b322527ebbd3c7875857b7a4c676b79"
+    },
+    {
+      "kind": 6,
+      "name": "Q5_0",
+      "width": 96,
+      "elements_per_block": 32,
+      "bytes_per_block": 22,
+      "encoded": "q5_0.bin",
+      "expected": "q5_0.f32le",
+      "encoded_sha256": "1a630e2f36fbd95bc686f17ff35d489368659680b007256edc7e2dda9463d1dc",
+      "expected_sha256": "e444a293b726aea27c2058261e8a2aadd67789056a9c22d168dcaac1dddfa0a0"
+    },
+    {
+      "kind": 7,
+      "name": "Q5_1",
+      "width": 96,
+      "elements_per_block": 32,
+      "bytes_per_block": 24,
+      "encoded": "q5_1.bin",
+      "expected": "q5_1.f32le",
+      "encoded_sha256": "8086c509155638f0eb5f1c5de252b67c2889736dca39350ce719c09048c610a3",
+      "expected_sha256": "418a39f32e5a3d3974c09a6793bb42e97813ccf6ec11d439b2b809a7d1797cd2"
+    },
+    {
+      "kind": 12,
+      "name": "Q4_K",
+      "width": 768,
+      "elements_per_block": 256,
+      "bytes_per_block": 144,
+      "encoded": "q4_k.bin",
+      "expected": "q4_k.f32le",
+      "encoded_sha256": "6290c8d6526d1dfc96fff57ee87843701ad27592e7827891d5d32e294b0922bf",
+      "expected_sha256": "cad9abae0b7f9a7130e8937998649de18a11cdfa6c62837ccee7611b4dc12fd2"
+    },
+    {
+      "kind": 13,
+      "name": "Q5_K",
+      "width": 768,
+      "elements_per_block": 256,
+      "bytes_per_block": 176,
+      "encoded": "q5_k.bin",
+      "expected": "q5_k.f32le",
+      "encoded_sha256": "273e167a45774d8cb9a218ca80025e265b35c51b6a9c548687765716c4ad4466",
+      "expected_sha256": "cab946f64698dab21aec6399d7596151f4654c8472bf4d25cd3526f283836cd0"
+    },
+    {
+      "kind": 14,
+      "name": "Q6_K",
+      "width": 768,
+      "elements_per_block": 256,
+      "bytes_per_block": 210,
+      "encoded": "q6_k.bin",
+      "expected": "q6_k.f32le",
+      "encoded_sha256": "a8679b844d5300420f6b14db5179d2c46bb43ef5e3cd48a427a9233256d69dc6",
+      "expected_sha256": "12a8c99a7622cab9cb2cf0f2ac41ba1a17f1b12d62f9d04704d9608dbeafd446"
+    },
+    {
+      "kind": 20,
+      "name": "IQ4_NL",
+      "width": 96,
+      "elements_per_block": 32,
+      "bytes_per_block": 18,
+      "encoded": "iq4_nl.bin",
+      "expected": "iq4_nl.f32le",
+      "encoded_sha256": "8ae97f5b1e7df89b8ad1a885f7460d4b8d64e3194676164a18f343774a825a90",
+      "expected_sha256": "d8d27f9c911b743373403293b06b5355fe8c4cc995f2700f839f760f592135e2"
+    }
+  ]
+}

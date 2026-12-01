@@ -1,0 +1,241 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// A subgroup computes a 32x32 output tile using four 16x16 fragments.
+// Regenerate dense_q4.spv with glslangValidator --target-env vulkan1.3
+// --spirv-val -g0 -Os -o dense_q4.spv dense_q4.comp.
+// Add -DQ6_K=1 and output dense_q6.spv for Q6_K.
+#ifdef Q6_K
+#define ROWS 64
+#else
+#define ROWS 128
+#endif
+#define TOKENS 128
+#define PLANES 3
+#define GROUPS 2
+
+#define THREADS (ROWS * TOKENS / 32)
+#define AFragment coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define BFragment coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define IFragment coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+layout(local_size_x = THREADS) in;
+layout(set = 0, binding = 0, std430) readonly buffer Weights { uint weights[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Activations { uint activations[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Output { float output_values[]; };
+layout(set = 0, binding = 3, std140) uniform Projection {
+    uint width, height, batch, kind;
+    uint row_bytes, rows_per_head, input_stride, input_head_stride;
+} p;
+
+const uint WEIGHT_PITCH = GROUPS * 8u + 4u;
+const uint INPUT_PITCH = PLANES * GROUPS * 8u + 4u;
+const uint INPUT_WORDS = 2u + PLANES * 8u;
+const uint FRAGMENTS = ROWS * TOKENS / (32u * 32u);
+
+shared uint weight_codes[ROWS * WEIGHT_PITCH];
+shared uint input_codes[TOKENS * INPUT_PITCH];
+shared vec2 weight_parameters[GROUPS * ROWS];
+shared vec2 input_parameters[GROUPS * TOKENS];
+shared int fragment_coordinates[256];
+
+#ifdef Q6_K
+uint word_at(uint byte_offset) {
+    uint index = byte_offset / 4u;
+    uint word = weights[index];
+    if ((byte_offset & 2u) == 0u) { return word; }
+    return (word >> 16u) | (weights[index + 1u] << 16u);
+}
+
+uint q6_word(uint block, uint group, uint column) {
+    uint half_block = group / 4u;
+    uint quarter = group % 4u;
+    uint low = word_at(block + half_block * 64u + (quarter % 2u) * 32u + 4u * column);
+    uint high = word_at(block + 128u + half_block * 32u + 4u * column);
+    uint q = ((low >> ((quarter / 2u) * 4u)) & 0x0f0f0f0fu)
+        | (((high >> (quarter * 2u)) & 0x03030303u) << 4u);
+    uint signed_q = q ^ 0x20202020u;
+    return signed_q | ((signed_q & 0x20202020u) * 6u);
+}
+
+vec2 weight_scale(uint block, uint group) {
+    // Two signed scales for the two 16-column halves of this input group.
+    uint scales_at = block + 192u + 2u * group;
+    int scales = int(weights[scales_at / 4u] >> ((scales_at % 4u) * 8u));
+    uint d_at = block + 208u;
+    uint d = weights[d_at / 4u] >> ((d_at % 4u) * 8u);
+    return unpackHalf2x16(d).x * vec2(bitfieldExtract(scales, 0, 8), bitfieldExtract(scales, 8, 8));
+}
+#else
+uint scale_byte(uint block, uint byte_index) {
+    return (weights[block + 1u + byte_index / 4u] >> (8u * (byte_index % 4u))) & 255u;
+}
+
+vec2 weight_scale(uint block, uint group) {
+    uint i = group % 4u;
+    uint scale = scale_byte(block, i);
+    uint offset = scale_byte(block, i + 4u);
+    if (group < 4u) {
+        scale &= 63u;
+        offset &= 63u;
+    } else {
+        uint packed = scale_byte(block, i + 8u);
+        scale = ((scale >> 6u) << 4u) | (packed & 15u);
+        offset = ((offset >> 6u) << 4u) | (packed >> 4u);
+    }
+    return unpackHalf2x16(weights[block]) * vec2(scale, offset);
+}
+
+#endif
+
+void stage(uint first_row, uint first_token, uint input_group) {
+    for (uint i = gl_LocalInvocationIndex; i < TOKENS * GROUPS * 4u; i += THREADS) {
+        uint line = i / (GROUPS * 4u);
+        uint group = (i / 4u) % GROUPS;
+        uint word = (i % 4u) * 2u;
+        uint column = input_group + group;
+        uint row = first_row + line;
+        uint token = first_token + line;
+        uint sub = column % 8u;
+        if (line < ROWS) {
+            vec2 w_meta = vec2(0.0);
+            uvec2 q = uvec2(0u);
+            if (row < p.height) {
+#ifdef Q6_K
+                uint block = row * p.row_bytes + (column / 8u) * 210u;
+                q = uvec2(q6_word(block, sub, word), q6_word(block, sub, word + 1u));
+#else
+                uint block = row * (p.row_bytes / 4u) + (column / 8u) * 36u;
+                uint address = block + 4u + (sub / 2u) * 8u + word;
+                q = (uvec2(weights[address], weights[address + 1u]) >> ((sub % 2u) * 4u)) & 0x0f0f0f0fu;
+#endif
+                if (word == 0u) { w_meta = weight_scale(block, sub); }
+            }
+            uint weight_slot = line * WEIGHT_PITCH + group * 8u + word;
+            weight_codes[weight_slot] = q.x;
+            weight_codes[weight_slot + 1u] = q.y;
+            if (word == 0u) { weight_parameters[group * ROWS + line] = w_meta; }
+        }
+
+        uint source = (token * (p.input_stride / 32u) + column) * INPUT_WORDS;
+        [[unroll]] for (uint plane = 0u; plane < PLANES; ++plane) {
+            uvec2 x = uvec2(0u);
+            if (token < p.batch) {
+                uint address = source + 2u + plane * 8u + word;
+                x = uvec2(activations[address], activations[address + 1u]);
+            }
+            uint input_slot = line * INPUT_PITCH + (group * PLANES + plane) * 8u + word;
+            input_codes[input_slot] = x.x;
+            input_codes[input_slot + 1u] = x.y;
+        }
+        if (word == 0u) {
+            input_parameters[group * TOKENS + line] = token < p.batch
+                ? uintBitsToFloat(uvec2(activations[source], activations[source + 1u])) : vec2(0.0);
+        }
+    }
+}
+
+void main() {
+    uint first_row = gl_WorkGroupID.x * ROWS;
+    uint first_token = gl_WorkGroupID.y * TOKENS;
+    for (uint i = gl_LocalInvocationIndex; i < 256u; i += THREADS) {
+        fragment_coordinates[i] = int(i);
+    }
+    barrier();
+
+    // The driver chooses the lane-to-element mapping. Loading the coordinates
+    // as an accumulator gives each lane the matching scale and output index.
+    IFragment coords;
+    coopMatLoad(coords, fragment_coordinates, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    float sums[2][4][8];
+    [[unroll]] for (uint wave_tile = 0u; wave_tile < 2u; ++wave_tile) {
+        [[unroll]] for (uint f = 0u; f < 4u; ++f) {
+            [[unroll]] for (uint e = 0u; e < coords.length(); ++e) {
+                sums[wave_tile][f][e] = 0.0;
+            }
+        }
+    }
+    for (uint k = 0u; k < p.width / 32u; k += GROUPS) {
+        stage(first_row, first_token, k);
+        barrier();
+        [[unroll]] for (uint wave_tile = 0u; wave_tile < 2u; ++wave_tile) {
+            uint tile = gl_SubgroupID + wave_tile * gl_NumSubgroups;
+            if (tile >= FRAGMENTS) { continue; }
+            uint weight_row = (tile % (ROWS / 32u)) * 32u;
+            uint input_row = (tile / (ROWS / 32u)) * 32u;
+            if (first_token + input_row >= p.batch || first_row + weight_row >= p.height) { continue; }
+            [[unroll]] for (uint group = 0u; group < GROUPS; ++group) {
+                AFragment a[2][2];
+                BFragment b[PLANES][2][2];
+                [[unroll]] for (uint f = 0u; f < 2u; ++f) {
+                    [[unroll]] for (uint half_column = 0u; half_column < 2u; ++half_column) {
+                        uint at = (weight_row + f * 16u) * WEIGHT_PITCH + group * 8u + half_column * 4u;
+                        coopMatLoad(a[f][half_column], weight_codes, at, WEIGHT_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                        [[unroll]] for (uint plane = 0u; plane < PLANES; ++plane) {
+                            uint bt = (input_row + f * 16u) * INPUT_PITCH + (group * PLANES + plane) * 8u + half_column * 4u;
+                            coopMatLoad(b[plane][f][half_column], input_codes, bt, INPUT_PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                        }
+                    }
+                }
+
+                [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+                    [[unroll]] for (uint c = 0u; c < 2u; ++c) {
+#ifdef Q6_K
+                        [[unroll]] for (uint half_column = 0u; half_column < 2u; ++half_column) {
+                            IFragment dot[PLANES];
+                            [[unroll]] for (uint plane = 0u; plane < PLANES; ++plane) {
+                                dot[plane] = coopMatMulAdd(a[r][half_column], b[plane][c][half_column], IFragment(0));
+                            }
+                            [[unroll]] for (uint e = 0u; e < coords.length(); ++e) {
+                                uint coord = uint(coords[e]);
+                                float w = weight_parameters[group * ROWS + weight_row + r * 16u + coord / 16u][half_column];
+                                float x = input_parameters[group * TOKENS + input_row + c * 16u + coord % 16u].x;
+                                float d = float(dot[0][e]) * 65536.0 + float(dot[1][e] * 256 + dot[2][e]);
+                                sums[wave_tile][r * 2u + c][e] += w * (x * d);
+                            }
+                        }
+#else
+                        IFragment dot[PLANES];
+                        [[unroll]] for (uint plane = 0u; plane < PLANES; ++plane) {
+                            dot[plane] = IFragment(0);
+                            dot[plane] = coopMatMulAdd(a[r][0], b[plane][c][0], dot[plane]);
+                            dot[plane] = coopMatMulAdd(a[r][1], b[plane][c][1], dot[plane]);
+                        }
+                        [[unroll]] for (uint e = 0u; e < coords.length(); ++e) {
+                            uint coord = uint(coords[e]);
+                            vec2 w = weight_parameters[group * ROWS + weight_row + r * 16u + coord / 16u];
+                            vec2 x = input_parameters[group * TOKENS + input_row + c * 16u + coord % 16u];
+                            float d = float(dot[0][e]) * 65536.0 + float(dot[1][e] * 256 + dot[2][e]);
+                            sums[wave_tile][r * 2u + c][e] += w.x * (x.x * d) - w.y * x.y;
+                        }
+#endif
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint wave_tile = 0u; wave_tile < 2u; ++wave_tile) {
+        uint tile = gl_SubgroupID + wave_tile * gl_NumSubgroups;
+        if (tile >= FRAGMENTS) { continue; }
+        uint weight_row = first_row + (tile % (ROWS / 32u)) * 32u;
+        uint input_row = first_token + (tile / (ROWS / 32u)) * 32u;
+        [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+            [[unroll]] for (uint c = 0u; c < 2u; ++c) {
+                [[unroll]] for (uint e = 0u; e < coords.length(); ++e) {
+                    uint coord = uint(coords[e]);
+                    uint row = weight_row + r * 16u + coord / 16u;
+                    uint token = input_row + c * 16u + coord % 16u;
+                    if (row < p.height && token < p.batch) {
+                        output_values[token * p.height + row] = sums[wave_tile][r * 2u + c][e];
+                    }
+                }
+            }
+        }
+    }
+}

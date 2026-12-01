@@ -1,0 +1,12 @@
+[package]
+name = "glm-backend-compare"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tule-rust = { path = "../..", features = ["gpu-vulkan"] }
+serde_json = "1"
+rayon = "1"
+
+[patch.crates-io]
+wgpu-hal = { path = "../../vendor/wgpu-hal" }

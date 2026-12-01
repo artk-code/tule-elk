@@ -1,0 +1,11 @@
+{
+  "source": "https://huggingface.co/zai-org/GLM-4.7-Flash/raw/7dd20894a642a0aa287e9827cb1a1f7f91386b67/chat_template.jinja",
+  "repository_commit": "7dd20894a642a0aa287e9827cb1a1f7f91386b67",
+  "license": "MIT",
+  "license_source": "https://huggingface.co/zai-org/GLM-4.7-Flash/blob/7dd20894a642a0aa287e9827cb1a1f7f91386b67/README.md",
+  "sha256": "6a48a183a38392ec104df5f27b4a01bb8bf5ac042b34d871b1b643284ee4afbf",
+  "retrieved_utc": "2026-11-18",
+  "purpose": "GLM-4.7-Flash template fallback when GGUF omits tokenizer.chat_template",
+  "source_sha256": "d63ad536c3c81880043e22ec7fd08db42b4d8fb7c89c7138bc562bfa25281375",
+  "local_change": "Trim whitespace from the last-user index scan so adding a user turn preserves the rendered prefix"
+}

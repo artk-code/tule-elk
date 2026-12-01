@@ -1,0 +1,171 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Regenerate with glslangValidator 16.2.0:
+//   glslangValidator --target-env vulkan1.3 --spirv-val -g0 -Os -o mla_fragment.spv mla_fragment.comp
+//
+// Keep each 16-query x 16-feature value product in its producing subgroup.
+// All subgroups share the original 64-key score and probability tiles. Only
+// query-row rescaling factors cross waves in the online value update.
+#define AFragment coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define BFragment coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CFragment coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ROW_MAJOR gl_CooperativeMatrixLayoutRowMajor
+#define COL_MAJOR gl_CooperativeMatrixLayoutColumnMajor
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) readonly buffer Plain { vec4 values[]; } plain;
+layout(set = 0, binding = 1, std430) readonly buffer Queries { vec4 values[]; } queries;
+layout(set = 0, binding = 2, std430) readonly buffer Factors { vec4 values[]; } factors;
+layout(set = 0, binding = 3, std430) readonly buffer Cache { f16vec4 values[]; } cache;
+layout(set = 0, binding = 4, std430) writeonly buffer Output { float values[]; } result;
+layout(set = 0, binding = 5, std140) uniform Mla {
+    uint batch, heads, head_dim, q_rank, rank, rope_dim, start, shards, shard_size, embedding;
+    float scale, epsilon;
+    uint factor_offset;
+} p;
+
+const uint CACHE_STRIDE = 144u, QUERY_STRIDE = 146u, PROBABILITY_STRIDE = 18u;
+const float NEGATIVE_MAX = -3.402823e38;
+shared f16vec4 query_tile[16 * 146];
+shared vec4 scores[16 * 16];
+shared f16vec4 probabilities[16 * 18];
+shared float coordinates[256];
+shared float carries[16], denominators[16];
+
+vec4 rotated_query(uint query, uint token, uint column) {
+    vec4 rotary_query = queries.values[query * 64u + 48u + column];
+    vec4 angle = factors.values[p.factor_offset / 4u + token * 16u + column];
+    return vec4(rotary_query.x * angle.x - rotary_query.y * angle.y,
+                rotary_query.x * angle.y + rotary_query.y * angle.x,
+                rotary_query.z * angle.z - rotary_query.w * angle.w,
+                rotary_query.z * angle.w + rotary_query.w * angle.z);
+}
+
+float row_maximum(float value) {
+    value = max(value, subgroupShuffleXor(value, 1u));
+    value = max(value, subgroupShuffleXor(value, 2u));
+    return max(value, subgroupShuffleXor(value, 4u));
+}
+
+float row_sum(float value) {
+    value += subgroupShuffleXor(value, 1u);
+    value += subgroupShuffleXor(value, 2u);
+    return value + subgroupShuffleXor(value, 4u);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint first_query = gl_WorkGroupID.x * 16u;
+    uint query_count = p.batch * p.heads;
+    uint last_key = p.start + (min(first_query + 16u, query_count) - 1u) / p.heads;
+    for (uint index = lane; index < 16u * CACHE_STRIDE; index += 128u) {
+        uint row = index / CACHE_STRIDE, column = index % CACHE_STRIDE, query = first_query + row;
+        vec4 value = vec4(0.0);
+        if (query < query_count) {
+            value = column < 128u
+                ? plain.values[query * 128u + column]
+                : rotated_query(query, query / p.heads, column - 128u);
+        }
+        query_tile[row * QUERY_STRIDE + column] = f16vec4(value * p.scale);
+    }
+    for (uint index = lane; index < 256u; index += 128u) {
+        coordinates[index] = float(index);
+    }
+    barrier();
+    // The lane-to-element mapping is implementation-defined. Loading row-major
+    // indices into an accumulator gives each lane its own (query, feature).
+    CFragment fragment_coordinates;
+    coopMatLoad(fragment_coordinates, coordinates, 0u, 16u, ROW_MAJOR);
+    // A 128-thread group contains four 32-lane waves or two 64-lane waves.
+    // Distribute the 32 output fragments across them, with at most 16 per wave.
+    CFragment accumulators[16];
+    [[unroll]] for (uint fragment = 0u; fragment < 16u; fragment++) {
+        accumulators[fragment] = CFragment(0.0);
+    }
+
+    // XOR reductions require contiguous physical subgroup lanes for each row.
+    // This SPIR-V 1.6 shader has local_size_x=128, a multiple of both
+    // supported subgroup widths (32 and 64), so every subgroup is full.
+    uint subgroup_lane = gl_SubgroupInvocationID;
+    uint row = (gl_SubgroupID * gl_SubgroupSize + subgroup_lane) / 8u;
+    uint stripe = subgroup_lane % 8u;
+    uint causal_key = p.start + (first_query + row) / p.heads;
+    float maximum = NEGATIVE_MAX, denominator = 0.0;
+    for (uint key = 0u; key <= last_key; key += 64u) {
+        for (uint tile = gl_SubgroupID; tile < 4u; tile += gl_NumSubgroups) {
+            CFragment query_key = CFragment(0.0);
+            for (uint feature = 0u; feature < CACHE_STRIDE; feature += 4u) {
+                AFragment query_operand;
+                BFragment key_operand;
+                coopMatLoad(query_operand, query_tile, feature, QUERY_STRIDE, ROW_MAJOR);
+                coopMatLoad(key_operand, cache.values, (key + tile * 16u) * CACHE_STRIDE + feature,
+                            CACHE_STRIDE, COL_MAJOR);
+                query_key = coopMatMulAdd(query_operand, key_operand, query_key);
+            }
+            coopMatStore(query_key, scores, tile * 4u, 16u, ROW_MAJOR);
+        }
+        barrier();
+        uint score_index = row * 16u + stripe, probability_index = row * PROBABILITY_STRIDE + stripe;
+        uvec4 positions = uvec4(key + stripe * 4u) + uvec4(0u, 1u, 2u, 3u);
+        vec4 left = mix(vec4(NEGATIVE_MAX), scores[score_index], lessThanEqual(positions, uvec4(causal_key)));
+        vec4 right = mix(vec4(NEGATIVE_MAX), scores[score_index + 8u], lessThanEqual(positions + 32u, uvec4(causal_key)));
+        vec4 pairs = max(left, right);
+        float next_max = max(maximum, row_maximum(max(max(pairs.x, pairs.y), max(pairs.z, pairs.w))));
+        float carry = exp(maximum - next_max);
+        vec4 left_probability = exp(left - vec4(next_max)), right_probability = exp(right - vec4(next_max));
+        denominator = denominator * carry + row_sum(dot(left_probability + right_probability, vec4(1.0)));
+        maximum = next_max;
+        probabilities[probability_index] = f16vec4(left_probability);
+        probabilities[probability_index + 8u] = f16vec4(right_probability);
+        if (stripe == 0u) {
+            carries[row] = carry;
+            denominators[row] = denominator;
+        }
+        barrier();
+
+        // All value-column fragments consume the same four probability matrices.
+        // Each wave keeps those operands until this 64-key block is complete.
+        AFragment probability_operands[4];
+        [[unroll]] for (uint chunk = 0u; chunk < 4u; chunk++) {
+            coopMatLoad(probability_operands[chunk], probabilities, chunk * 4u, PROBABILITY_STRIDE, ROW_MAJOR);
+        }
+
+        // The next block's score barrier also protects these probability reads.
+        [[unroll]] for (uint fragment = 0u; fragment < 16u; fragment++) {
+            uint tile = gl_SubgroupID + fragment * gl_NumSubgroups;
+            if (tile >= 32u) continue;
+            CFragment product = CFragment(0.0);
+            [[unroll]] for (uint chunk = 0u; chunk < 4u; chunk++) {
+                BFragment value_operand;
+                coopMatLoad(value_operand, cache.values, (key + chunk * 16u) * CACHE_STRIDE + tile * 4u,
+                            CACHE_STRIDE, ROW_MAJOR);
+                product = coopMatMulAdd(probability_operands[chunk], value_operand, product);
+            }
+            [[unroll]] for (uint element = 0u; element < fragment_coordinates.length(); element++) {
+                uint row_offset = uint(fragment_coordinates[element]) / 16u;
+                accumulators[fragment][element] =
+                    accumulators[fragment][element] * carries[row_offset] + product[element];
+            }
+        }
+    }
+    [[unroll]] for (uint fragment = 0u; fragment < 16u; fragment++) {
+        uint tile = gl_SubgroupID + fragment * gl_NumSubgroups;
+        if (tile >= 32u) continue;
+        [[unroll]] for (uint element = 0u; element < fragment_coordinates.length(); element++) {
+            uint coordinate = uint(fragment_coordinates[element]);
+            uint row_offset = coordinate / 16u;
+            uint column_offset = coordinate % 16u;
+            if (first_query + row_offset < query_count) {
+                result.values[(first_query + row_offset) * 512u + tile * 16u + column_offset] =
+                    accumulators[fragment][element] / denominators[row_offset];
+            }
+        }
+    }
+}

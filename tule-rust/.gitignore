@@ -1,0 +1,5 @@
+/target/
+/tests/results/
+/.local-toolchain/
+/.cargo-home/
+**/__pycache__/

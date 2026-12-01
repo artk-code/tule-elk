@@ -1,0 +1,15 @@
+
+running 10 tests
+test cpu::tests::invalid_shape_does_not_modify_output ... ok
+test cpu::tests::matrix_rows_do_not_mix ... ok
+test gguf::tests::rejects_offset_overflow ... ok
+test cpu::tests::rms_reference ... ok
+test gguf::tests::quantized_row_must_fit_a_block ... ok
+test gguf::tests::rejects_out_of_bounds ... ok
+test gguf::tests::valid_f32 ... ok
+test placement::tests::whole_layers_only ... ok
+test gguf::tests::unsupported_type_is_rejected ... ok
+test gguf::tests::truncated_files_return_errors ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

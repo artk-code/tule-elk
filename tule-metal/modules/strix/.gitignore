@@ -1,0 +1,7 @@
+build/
+probes/
+*.o
+*.hsaco
+*.elf
+*.db
+*.log

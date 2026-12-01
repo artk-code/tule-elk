@@ -1,0 +1,9 @@
+{
+  "fixture": "tests/fixtures/grok-24-tool-definitions.json",
+  "fixture_sha256": "bee11be6e36168389e1c100eab0ce3fbdd7c027448e115ccacd43452c08be196",
+  "source": "../moeserve/results/reverify-20261108-151906/grok-warmed/trial0-engine-mixed/proxy/0004-request.json",
+  "source_sha256": "7e282460005aebc34f564cd771f87c6484a06793363dc0760fa48b0027bd6e3c",
+  "tool_count": 24,
+  "same_tool_values": true,
+  "note": "Only tool declarations copied; no private messages or authentication headers copied from source request."
+}

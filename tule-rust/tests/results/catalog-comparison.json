@@ -1,0 +1,16 @@
+[
+  {
+    "model": "llama3.2-1b.gguf",
+    "architecture": "llama",
+    "tensors": 147,
+    "weight_bytes": 1313251456,
+    "matches_moeserve_catalog": true
+  },
+  {
+    "model": "sha256-9eba2761cf0b88b8bc11a065a7b5b47f1b13ce820e8e492cb1010b450f9ec950",
+    "architecture": "glm4moelite",
+    "tensors": 844,
+    "weight_bytes": 19009178112,
+    "matches_moeserve_catalog": true
+  }
+]

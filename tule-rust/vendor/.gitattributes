@@ -1,0 +1,2 @@
+# Preserve the source archive's CRLF line endings.
+wgpu-hal/src/vulkan/descriptor.rs -text whitespace=trailing-space,space-before-tab,cr-at-eol

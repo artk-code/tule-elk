@@ -1,0 +1,5 @@
+[resolver]
+incompatible-rust-versions = "fallback"
+
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }

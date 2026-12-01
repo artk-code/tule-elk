@@ -1,0 +1,485 @@
+llama.cpp Rust Port: Component Breakdown &
+Pre-Coding Engineering Plan
+
+1. Executive Summary & Architectural Philosophy
+Porting llama.cpp to Rust requires understanding why the C/C++ codebase achieves high
+throughput on consumer hardware where general-purpose deep learning frameworks struggle.
+Unlike eager-mode frameworks (PyTorch, Candle) that allocate tensors dynamically per operation,
+llama.cpp is built around four core systems invariants:
+
+
+   ●​ Zero-Allocation Hot Paths via Arena Contexts & Graph Liveness Planning: Intermediate
+       tensors are planned ahead of execution and aliased in pre-allocated device/host buffers
+       rather than heap-allocated per forward pass.
+   ●​ Quantized-Native Execution: Weights remain in block-quantized formats (K-quants, I-
+       quants, MXFP4, ternary) in RAM/VRAM and are consumed directly inside fused matrix-
+       vector (GEMV) and matrix-matrix (GEMM) kernels without full-tensor dequantization.
+   ●​ Strict Layer Separation: The codebase is strictly stratified into libggml (low-level tensor
+       math, allocators, and hardware backends), libllama (GGUF loading, model graphs,
+       unified KV/recurrent state memory, tokenizers, and samplers), common + libmtmd (chat
+       templates, speculative decoding, multimodal encoders), and tools (CLI, quantizer, and
+       continuous-batching HTTP server).
+   ●​ Data-Oriented POD Layouts: Core tensor descriptors and quantized weight blocks use
+       predictable C-compatible memory layouts (POD structs) with runtime ggml_type enum
+       dispatch rather than deep OOP inheritance hierarchies or bloated C++ template
+       instantiations.
+
+
+Unlike existing Rust ML frameworks (Candle for eager Hugging Face inference or Burn for generic
+training/inference), a true Rust port of llama.cpp specifically targets static/per-batch graph
+planning, native GGUF mmap zero-copy loading, first-class block/vector quantization kernels,
+and heterogeneous CPU+GPU subgraph splitting (ggml_backend_sched).
+
+
+
+2. End-to-End Inference Data Flow
+Before decomposing individual modules, every token generated in llama.cpp traverses a
+deterministic 7-stage pipeline:
+       1.​ Model Initialization: Parse the GGUF header and key-value metadata, construct the
+          vocabulary and architecture hyperparameters, mmap weight pages from disk, and stream/
+          pin layer tensors onto target hardware backend buffers.
+       2.​ Tokenization & Batch Construction: Convert raw UTF-8 strings (and optional multimodal
+          soft embeddings) into token IDs, sequence IDs, and positional indices packaged into an
+          input llama_batch.
+       3.​ Micro-Batch Splitting (llama-batch): Validate and slice the user batch into hardware-
+          sized micro-batches (ubatch), separating parallel prompt processing (Prefill, compute-
+          bound GEMM) from single-token generation (Decode, memory-bandwidth-bound GEMV).
+       4.​ Memory / KV Slot Preparation (llama-memory): Reserve or update contiguous/paged KV
+          cache cells (or recurrent SSM state slots) for active sequences, applying any pending RoPE
+          position shifts or sequence forks.
+       5.​ Per-Architecture Graph Construction (llama-graph & src/models/*): Build a
+          declarative ggml_cgraph DAG of tensor operations tailored to the model family (Dense
+          Transformer, Sparse MoE, Mamba/RWKV, or Hybrid) without executing math yet.
+       6.​ Subgraph Scheduling & Kernel Dispatch (ggml_backend_sched & ggml_gallocr):
+          Partition the DAG across registered backends (e.g., Vulkan/CUDA GPU layers + AVX-512/
+          NEON CPU spillover), allocate temporary buffers via liveness analysis, insert cross-device
+          async copies, and execute kernels to produce output logits or embeddings.
+       7.​ Grammar Masking & Token Sampling (llama-sampler & llama-grammar): Filter logits
+          through GBNF grammar state machines, apply repetition/DRY penalties and temperature/
+          min-p/top-p truncation, sample the next token ID, update sampler/grammar states, and
+          loop.
+
+
+
+   3. Layer-by-Layer Component Breakdown
+
+   Layer 1: libggml — Portable Tensor, Memory & Compute Engine
+   ggml is a standalone, LLM-agnostic tensor computation engine located under ggml/. It has zero
+   knowledge of tokens, Transformers, or GGUF models.
+
+
+Upstream Component                 Core Responsibility                  Key Data Structures & Mechanics
+
+
+Core Tensor & Context (ggml.c)     Defines tensor descriptors,          ggml_tensor (4D shape ne[4],
+                                   symbolic operations, and bump-       byte strides nb[4], ggml_type
+                                   allocated memory arenas.             data format, ggml_op opcode,
+                                                                        src[] input edges),
+                                                                        ggml_context (contiguous
+                                                                        linear arena), ggml_cgraph
+Upstream Component               Core Responsibility                Key Data Structures & Mechanics
+
+
+                                                                    (topologically ordered op nodes
+                                                                    + leaf weights).
+
+Graph Memory Allocator (ggml-    Minimizes peak RAM/VRAM            ggml_gallocr and
+alloc.c)                         usage for intermediate             ggml_dyn_tallocr: Performs
+                                 activations during a forward       static liveness/lifetime analysis
+                                 pass.                              across ggml_cgraph nodes so
+                                                                    non-overlapping intermediate
+                                                                    tensors share the exact same
+                                                                    underlying memory offsets (in-
+                                                                    place views and buffer aliasing).
+
+Quantization Subsystem (ggml-    Defines compressed weight          Fixed-size byte blocks: Legacy
+quants.c)                        block layouts, quantization/       (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0),
+                                 dequantization routines, and       Super-block K-quants (Q2_K–
+                                 importance-weighted calibration.   Q6_K with 6-bit quantized scales/
+                                                                    mins), Importance-matrix vector-
+                                                                    codebook I-quants (IQ1_S–
+                                                                    IQ4_XS), plus FP16, BF16, FP8,
+                                                                    and ternary (TQ1_0, TQ2_0).
+                                                                    Exposes fused vec_dot micro-
+                                                                    kernels.
+
+Backend Abstraction & Registry   Decouples graph definitions from   ggml_backend_dev_t (device
+(ggml-backend*.cpp)              physical accelerators and          enumeration, VRAM caps),
+                                 supports runtime plugin            ggml_backend_buffer_t
+                                 discovery.                         (VRAM, unified memory, or
+                                                                    pinned host staging memory),
+                                                                    ggml_backend_t (command
+                                                                    queues, async events, graph
+                                                                    execution), and ggml-backend-
+                                                                    dl (dynamic shared-library
+                                                                    backend loading).
+
+Heterogeneous Graph              Splits a single compute graph      Assigns each op node to the
+Scheduler                        across multiple devices (multi-    highest-priority backend holding
+(ggml_backend_sched)             GPU or GPU + CPU RAM               its weight tensor, detects cross-
+                                 offload).                          backend edges, injects async
+                                                                    host/device copy nodes, and
+Upstream Component                Core Responsibility                  Key Data Structures & Mechanics
+
+
+                                                                       orchestrates multi-stream
+                                                                       synchronization.
+
+Hardware Backends (ggml-cpu,      Executes low-level hardware          CPU: Threadpool barrier sync +
+ggml-cuda, ggml-vulkan,           kernels for MUL_MAT,                 AVX2/AVX-512/AMX, ARM
+ggml-metal, ggml-sycl, ggml-      MUL_MAT_ID (MoE),                    NEON/SVE/KleidiAI SIMD
+rpc)                              FLASH_ATTN_EXT, ROPE,                intrinsics. GPU: Custom
+                                  RMS_NORM, and elementwise ops.       quantized GEMV/GEMM shaders/
+                                                                       kernels in CUDA/HIP, Vulkan
+                                                                       SPIR-V compute shaders, Metal
+                                                                       MSL, SYCL, WebGPU, and TCP-
+                                                                       based ggml-rpc remote
+                                                                       workers.
+
+
+
+   Layer 2: GGUF Binary Container & Weight Loader
+   Bridges ggml raw buffers and libllama model definitions via the GGUF specification.
+
+
+       ●​ GGUF Parser & Serializer (gguf.cpp): Reads and writes self-contained model files
+          consisting of:
+              ○​ Header: 4-byte magic (GGUF), format version (v3), tensor_count, and
+                 metadata_kv_count.
+              ○​ Typed KV Metadata Store: Strongly typed key-value pairs (uint32, float32,
+                 bool, UTF-8 string, nested typed array) storing architecture topology
+                 (general.architecture), context length, RoPE frequency bases, chat templates,
+                 and the entire tokenizer vocabulary.
+              ○​ Tensor Directory: Name, rank, dimensions, ggml_type, and relative byte offset for
+                 every tensor.
+              ○​ Page-Aligned Tensor Payload: 32-byte (or custom) aligned raw tensor blocks
+                 immediately following the header.
+       ●​ Memory-Mapped File Loader (llama-model-loader.cpp, llama-mmap.cpp): Uses OS
+          virtual memory (mmap on POSIX, CreateFileMapping on Windows) for instant startup and
+          OS page-cache sharing across processes. Supports multi-file sharded GGUFs, direct I/O /
+          pinned host staging for fast PCIe DMA transfers to GPUs, and tensor validation (bounds
+          checking against malformed offsets or integer overflows).
+       ●​ Adapter Engine (llama-adapter.cpp): Loads external LoRA adapters and Control Vectors
+          from GGUF files, either merging them into weights at load time or applying dynamic ggml
+          LoRA side-branches at runtime per sequence.
+Layer 3: libllama — LLM Execution, Unified Memory & Decoding Core
+Located in src/ and exposed publicly via a stable C ABI (include/llama.h), libllama turns raw
+tensor primitives into a stateful sequence-processing engine.
+
+
+3.1 Vocabulary & Multi-Algorithm Tokenizer (llama-vocab.cpp)
+   ●​ Responsibilities: Converts raw text to token IDs and incrementally detokenizes token IDs
+       back into valid UTF-8 byte streams (handling incomplete multi-byte UTF-8 sequences split
+       across tokens).
+   ●​ Supported Engines:
+         ○​ SPM (SentencePiece / Unigram): Priority-queue bigram merge with byte fallback
+               (<0xXX>).
+           ○​ BPE (Byte-Pair Encoding): GPT-2 byte-level BPE plus model-specific regex pre-
+               tokenizers (Llama 3, Qwen 2, DeepSeek, Tekken, Command-R).
+           ○​ WPM (WordPiece), UGM, and RWKV World Tokenizer.
+   ●​ Special Tokens: Parses BOS/EOS/EOT/PAD/FIM tokens and control/user-defined special
+       strings via Aho-Corasick / trie matching prior to regex splitting.
+
+
+3.2 Model Registry & Per-Architecture Graph Builders (llama-model.cpp, llama-
+graph.cpp, src/models/*)
+   ●​ Responsibilities: Maps string tensor names (e.g., blk.0.attn_q.weight) to strongly
+       typed layer structs and constructs per-microbatch ggml_cgraph topologies.
+   ●​ Architectural Coverage:
+         ○​ Dense Causal & Encoder-Decoder Transformers: Llama, Mistral, Qwen, Gemma,
+               Phi, StarCoder, T5/BERT embeddings.
+           ○​ Sparse Mixture-of-Experts (MoE): Mixtral, Qwen-MoE, DeepSeek-V2/V3. Relies
+               heavily on ggml_mul_mat_id to gather and compute only active top-k routed
+               experts without duplicating activations, plus shared-expert branches.
+           ○​ Attention Variants: Grouped-Query Attention (GQA), Multi-head Latent Attention
+               (MLA with compressed KV latent projections), Sliding Window Attention (SWA),
+               Attention Sinks, ALiBi, and multi-dimensional RoPE (Linear, YaRN, LongRoPE, M-
+               RoPE for vision/video).
+           ○​ State-Space & Hybrid Architectures: Mamba / Mamba-2, RWKV-6/7, and hybrid
+               Attention+SSM stacks (Jamba, Granite, Qwen3-Next).
+
+
+3.3 Execution Context & Micro-Batch Splitter (llama-context.cpp, llama-batch.cpp)
+   ●​ llama_batch_allocr (llama-batch.cpp): Acts as the traffic splitter between user
+       requests and hardware graph execution. Validates token/embedding arrays, causal masks,
+       and sequence memberships, then splits arbitrarily complex multi-sequence batches into
+       uniform micro-batches (llama_ubatch) via split_simple, split_equal (balanced
+       sequences for coupled graph shapes), or split_seq.
+   ●​ llama_context (llama-context.cpp): Owns the ggml_backend_sched instance, graph
+       allocator, output logit/embedding ring buffers, threadpool bindings, and the main
+       decode() / encode() execution loop. Supports causal LM logits, pooled sequence
+       embeddings (Mean, CLS, Last, Rank), and abort callbacks.
+
+
+3.4 Unified Memory & KV / Recurrent State Subsystem (llama-memory.h, llama-kv-
+cache*.cpp, llama-memory-*.cpp)
+Recently refactored in upstream llama.cpp behind a clean polymorphic llama_memory_i
+contract so non-Transformer and hybrid models are first-class citizens:
+
+
+   ●​ Standard KV Cache (llama-kv-cache.cpp): Pre-allocates per-layer K and V backend
+       tensors (supporting FP16, BF16, Q8_0, Q4_0 quantized KV storage). Manages a cell array
+       tracking token position pos and set of seq_ids sharing each cell—enabling zero-copy
+       prefix sharing (e.g., shared system prompt across 16 parallel agent branches), sequence
+       deletion (seq_rm), sequence copying (seq_cp), and RoPE context shifting (seq_add).
+   ●​ Interleaved Sliding Window Cache (llama-kv-cache-iswa.cpp): Maintains dual KV
+       caches—a full-context cache for global attention layers / attention sinks and a compact
+       ring-buffer cache for sliding-window layers (Gemma 2/3, Ministral).
+   ●​ Recurrent & Hybrid Memory (llama-memory-recurrent.cpp, llama-memory-
+       hybrid.cpp): Manages fixed-size temporal convolution and SSM state tensors per
+       sequence for Mamba/RWKV, and composes KV + Recurrent caches side-by-side for
+       Jamba-style hybrid models.
+
+
+3.5 Composable Sampler Chain & GBNF Grammar Engine (llama-sampler.cpp,
+llama-grammar.cpp)
+   ●​ Sampler Pipeline (llama-sampler.cpp): Implements a stateless/stateful filter chain
+       (llama_sampler_chain) over llama_token_data_array (id, logit, p). Built-in stages
+       include:
+           ○​ History-aware Penalties: Repetition, frequency, presence, and DRY (Don't Repeat
+               Yourself n-gram sequence breaker).
+           ○​ Truncation & Warping Filters: top_k, top_p (nucleus), min_p, typical_p, xtc
+               (Exclude Top Choices), dynamic temperature, and logit_bias.
+           ○​ Terminal Selectors: greedy argmax, dist (multinomial PRNG sampling), and
+               Mirostat v1/v2 perplexity controllers.
+   ●​ GBNF Constrained Decoding (llama-grammar.cpp): Compiles Backus-Naur Form
+       grammars (and JSON Schemas translated into GBNF) into pushdown automata stacks.
+       During decoding, evaluates candidate tokens against active character/byte range rules and
+       sets rejected token logits to -inf before softmax. Crucially caches partial UTF-8 codepoint
+       states across token boundaries.
+Layer 4: Shared Runtime Helpers & Multimodal (common/, tools/mtmd/)
+   ●​ common/ Library: Shared application-level orchestration excluded from minimal libllama
+       builds:
+           ○​ Chat Template & Tool-Call Engine (chat.cpp, jinja/): Native C++ Jinja2 parser/
+                 evaluator rendering model-specific system/user/assistant turns, reasoning/thinking
+                 blocks (<think>), and structured tool-call schemas into raw prompts + dynamic
+                 GBNF constraints.
+           ○​ Speculative Decoding (speculative.cpp): Coordinates a small draft model (or n-
+                 gram lookup cache) proposing K tokens verified in a single parallel batch forward
+                 pass by the target model.
+           ○​ Model Fetching & Prompt Caching: Hugging Face Hub API integration
+                 (download.cpp, hf-cache.cpp), session state serialization, and CLI flag
+                 normalization.
+   ●​ Multimodal Engine (libmtmd / tools/mtmd/): Unified multimodal projector replacing
+       legacy standalone LLaVA wrappers. Runs vision encoders (CLIP, SigLIP, Qwen2-VL
+       dynamic resolution ViTs) and audio encoders (Whisper/Conformer mel-spectrogram
+       frontends) via ggml graphs to produce continuous embeddings spliced directly into
+       llama_batch.
+
+
+Layer 5: Binaries & Continuous-Batching Server (tools/)
+   ●​ llama-server (tools/server/): Production single-process multi-client HTTP inference
+       server modularized into server-queue (producer-consumer task dispatcher with deferred
+       continuations), server-context (parallel inference slot manager with automatic longest-
+       common-prefix KV cache reuse), server-task, OpenAI-compatible /v1/chat/
+       completions & /v1/responses SSE streaming endpoints, and native MCP (server-mcp)
+       client/tool routing.
+   ●​ llama-cli: Interactive terminal REPL and single-shot batch runner.
+   ●​ llama-quantize & llama-imatrix: Offline activation collector (computes per-channel
+       importance weights over calibration text) and multi-threaded weight quantizer converting
+       FP32/BF16/FP16 GGUFs into K-quant/I-quant GGUFs.
+   ●​ llama-bench & llama-perplexity: Deterministic prefill (pp) / decode (tg) throughput
+       micro-benchmarker and WikiText/KL-divergence quantization quality evaluator.
+
+
+
+4. Proposed Rust Workspace Crate Architecture
+To preserve llama.cpp's strict modularity while respecting Rust's ownership rules, compile times,
+and unsafe auditing boundaries, the port should be organized as a Cargo workspace with clear
+dependency DAG layers (unsafe restricted exclusively to mmap and hardware backend crates):
+                                                            Core Design & Idiomatic Rust
+Proposed Rust Crate          Maps To (llama.cpp)
+                                                            Strategy
+
+
+ggml-quants-rs               ggml-quants.c                  #[repr(C)] block structs
+                                                            (BlockQ4_0, BlockQ4K,
+                                                            BlockIQ2XXS) verified via
+                                                            bytemuck / zerocopy. Safe trait
+                                                            interface for quantize/dequantize
+                                                            with architecture-gated
+                                                            std::arch SIMD (avx2,
+                                                            avx512vnni, neon) vec_dot
+                                                            kernels.
+
+ggml-core-rs                 ggml.c, ggml-alloc.c           Arena + Generational/Typed
+                                                            Index Handles
+                                                            (TensorId(u32)): Avoids
+                                                            Rc<RefCell<Tensor>> or self-
+                                                            referential lifetime nightmares.
+                                                            ComputeGraph is a flat
+                                                            Vec<GraphNode> referencing
+                                                            TensorIds; GraphAllocator
+                                                            runs pure-Rust liveness interval
+                                                            coloring to emit (BufferId,
+                                                            usize) byte offsets.
+
+ggml-backend-rs              ggml-backend*.cpp              Defines safe BackendDevice,
+                                                            BackendBuffer, and
+                                                            BackendStream traits plus the
+                                                            pure-Rust BackendScheduler
+                                                            (subgraph partitioning + async
+                                                            staging buffer injection). Optional
+                                                            dynamic plugin loading via
+                                                            libloading.
+
+ggml-cpu-rs / ggml-vulkan-   ggml-cpu, ggml-vulkan, ggml-   Isolated accelerator crates.
+rs / ggml-cuda-rs / ggml-    cuda, ggml-metal               ggml-cpu-rs uses a lock-free
+metal-rs                                                    spin/park barrier threadpool
+                                                            (Rayon is suboptimal for tight
+                                                            microsecond decode barriers).
+                                                            GPU backends wrap ash (Vulkan
+                                                  Core Design & Idiomatic Rust
+Proposed Rust Crate   Maps To (llama.cpp)
+                                                  Strategy
+
+
+                                                  SPIR-V), cudarc (CUDA/HIP), or
+                                                  objc2-metal (Apple Silicon).
+
+gguf-rs               gguf.cpp, llama-mmap.cpp    Zero-copy binary reader/writer
+                                                  using memmap2 + strict checked
+                                                  arithmetic (checked_mul,
+                                                  checked_add) to guarantee
+                                                  untrusted GGUF files cannot
+                                                  trigger OOB reads or panics.
+
+llama-vocab-rs        llama-vocab.cpp             Pure-Rust SPM, BPE (with
+                                                  fancy-regex / aho-corasick
+                                                  pre-tokenizers), WPM, and UGM
+                                                  tokenizers loaded directly from
+                                                  gguf-rs metadata—no external
+                                                  tokenizer.json required.
+
+llama-memory-rs       llama-memory.h, llama-kv-   Trait SequenceMemory with
+                      cache*.cpp, llama-memory-   implementations KvCache,
+                      *.cpp                       SlidingWindowKvCache,
+                                                  RecurrentStateCache, and
+                                                  HybridMemory. Tracks SeqId
+                                                  bitsets per cell for copy-on-write
+                                                  prefix sharing.
+
+llama-models-rs       llama-model.cpp, llama-     Trait
+                      graph.cpp, src/models/*     ModelArchitecture::build_g
+                                                  raph(&self, ubatch, ctx,
+                                                  mem) -> ComputeGraph. Clean
+                                                  per-family submodules (llama,
+                                                  qwen, deepseek_moe, mamba2,
+                                                  gemma).
+
+llama-sampler-rs      llama-sampler.cpp, llama-   Trait SamplerStage composable
+                      grammar.cpp                 into SamplerChain, paired with
+                                                  a deterministic byte-level GBNF
+                                                  pushdown automaton and
+                                                                           Core Design & Idiomatic Rust
+Proposed Rust Crate                    Maps To (llama.cpp)
+                                                                           Strategy
+
+
+                                                                           serde_json schema-to-GBNF
+                                                                           compiler.
+
+llama-runtime-rs                       llama-context.cpp, llama-           High-level LlamaModel,
+                                       batch.cpp, common/                  LlamaContext,
+                                                                           BatchSplitter, speculative
+                                                                           decoding loop, and Jinja chat
+                                                                           renderer (minijinja crate
+                                                                           replaces custom C++ Jinja
+                                                                           parser cleanly).
+
+llama-mtmd-rs                          tools/mtmd/                         Vision and audio encoder graphs
+                                                                           producing embedding slices fed
+                                                                           into llama-runtime-rs.
+
+llama-server-rs & llama-               tools/server, tools/cli,            Async tokio + axum HTTP/SSE
+cli-rs                                 tools/quantize                      server implementing the
+                                                                           continuous-batching slot actor
+                                                                           queue, prefix trie matcher, and
+                                                                           MCP endpoints; clap-based CLI
+                                                                           and quantizer tools.
+
+
+
+    5. Critical Engineering Trade-Offs & Decisions Before Coding
+         1.​ Pure-Rust ggml vs. FFI Stepping-Stone Strategy:
+                ○​ Option A (100% Pure Rust from Bottom Up): Maximum memory safety, effortless
+                      cross-compilation (including WASM/embedded), and single Cargo build without
+                      CMake/C++ toolchains. However, rewriting hundreds of hand-tuned CUDA PTX,
+                      Vulkan SPIR-V, and AVX-512 quantized vec_dot kernels is 70%+ of total
+                      engineering effort.
+                ○​ Option B (Dual-Backend Trait Strategy — Recommended): Design ggml-backend-
+                      rs and ggml-core-rs in pure Rust immediately, implement ggml-cpu-rs + ggml-
+                      vulkan-rs natively, and optionally allow compiling existing upstream Vulkan SPIR-
+                      V / CUDA kernels via build.rs shader/PTX artifacts while keeping all host
+                      orchestration, GGUF parsing, memory management, graph scheduling, tokenizers,
+                      and server logic in 100% safe Rust.
+         2.​ Index-Handle DAG vs. Rust Lifetimes in ComputeGraph:
+         ○​ In C++, ggml_tensor holds raw pointers (ggml_tensor * src[GGML_MAX_SRC]).
+             Translating those to &'a Tensor<'a> in Rust creates viral invariance and borrow-
+             checker deadlocks during graph mutation/splitting. Using TensorId(u32) handles
+             indexing into a GraphArena gives cache-friendly contiguous storage, trivial Copy
+             semantics, and zero lifetime friction.
+  3.​ Threadpool Synchronization Overhead in Decode (GEMV):
+         ○​ During batch-1 autoregressive decode, a 7B–8B model executes hundreds of
+             microsecond-scale barriers per token. Standard work-stealing pools (rayon)
+             introduce OS futex wake jitter that tanks token/s. ggml-cpu-rs must implement a
+             dedicated hybrid spin-wait + futex barrier worker pool pinned to physical cores.
+  4.​ Dynamic Enum Dispatch (TensorType) vs. Rust Generics (Tensor<T>):
+         ○​ Mirroring llama.cpp, weight tensors in a single GGUF frequently mix Q4_K, Q6_K
+             (often used on output.weight and attn_v), and F32 (norms). Static generics
+             Tensor<Q4_K> cannot represent heterogeneous per-layer quantizations discovered
+             at runtime from GGUF headers. Runtime DataType enum dispatch at the kernel
+             boundary is mandatory.
+  5.​ Security Hardening Advantage:
+         ○​ Upstream C++ GGUF parsing, Jinja template evaluation, and GBNF grammar
+             compilation have historically been primary attack surfaces for heap overflows and
+             OOB reads on untrusted model files. Using safe slice bounds, checked header
+             offset validation in gguf-rs, and battle-tested Rust crates like minijinja
+             eliminates entire classes of memory corruption bugs by construction.
+
+
+
+6. Recommended Phased Execution Roadmap
+
+Phase 1 — Foundation (gguf-rs + ggml-quants-rs + ggml-core-rs)
+  ●​ Specify and verify zero-copy GGUF v3 parsing (mmap), tensor alignment checks, TensorId
+     graph arena, GraphAllocator lifetime interval planner, and scalar + AVX2/NEON
+     implementations for F32, F16, BF16, Q8_0, Q4_0, Q4_K, and Q6_K.
+  ●​ Exit Gate: Load a real quantized GGUF file, verify bit-exact vec_dot parity against
+     llama.cpp reference vectors.
+
+
+Phase 2 — Single-Sequence CPU Vertical Slice (llama-vocab-rs + llama-
+models-rs + llama-sampler-rs)
+  ●​ Implement BPE/SPM tokenizers, basic contiguous KvCache, Llama-3 / Qwen-2 dense
+     Transformer graph builder (RMSNorm, RoPE, GQA, SwiGLU), ggml-cpu-rs spin-barrier
+     threadpool, and greedy/top-p/min-p sampler chain.
+  ●​ Exit Gate: End-to-end deterministic text generation in llama-cli-rs matching llama.cpp
+     logits within floating-point tolerance.
+
+
+Phase 3 — Unified Memory, Structured Outputs & Advanced Architectures
+  ●​ Implement full SequenceMemory trait (prefix sharing, sliding-window ISWA, recurrent SSM
+     state), GBNF grammar engine + JSON schema compiler, Flash Attention CPU/GPU op, and
+     Sparse MoE (mul_mat_id).
+  ●​ Exit Gate: Run DeepSeek/Qwen-MoE and hybrid models with constrained JSON output and
+     multi-sequence prefix reuse.
+
+
+Phase 4 — Accelerator Backends & Heterogeneous Scheduler (ggml-backend-
+rs + GPU Crates)
+  ●​ Implement BackendScheduler subgraph splitter + pinned staging transfers, starting with a
+     cross-vendor ggml-vulkan-rs backend (covering AMD, Intel Arc, and NVIDIA) followed
+     by ggml-cuda-rs and ggml-metal-rs.
+  ●​ Exit Gate: Hybrid GPU+CPU partial layer offload (-ngl) running models larger than VRAM
+     at competitive tok/s.
+
+
+Phase 5 — Production Serving, Speculative Decoding & Multimodal (llama-
+server-rs + llama-mtmd-rs)
+  ●​ Build the tokio/axum continuous-batching slot scheduler, minijinja chat/tool-calling
+     pipeline, speculative draft verification, offline imatrix/quantizer CLI, and vision/audio
+     mtmd encoders.
+  ●​ Exit Gate: Drop-in OpenAI/MCP-compatible server passing multi-client concurrency,
+     prefix-caching, and throughput benchmarks.
+

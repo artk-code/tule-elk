@@ -1,0 +1,261 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// One workgroup multiplies 32 slots of the same expert by 64 weight rows.
+// For SwiGLU the second 32 rows come from the up bank. The workgroup shares two 32-column
+// groups per K tile, including the two Q6_K scales for each group.
+// Build with glslang -V --target-env vulkan1.3 -g0 -Os, adding -DGATE or -DQ6.
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer Gate { uint gate[]; };
+layout(binding = 1, std430) readonly buffer Up { uint up[]; };
+layout(binding = 2, std430) readonly buffer Input { uint packed[]; };
+layout(binding = 3, std430) writeonly buffer Output { float result[]; };
+struct Pick { uint expert; float weight; };
+layout(binding = 4, std430) readonly buffer Selection { Pick picks[]; };
+layout(binding = 5, std430) readonly buffer Shape { uvec4 matrix[4]; };
+layout(binding = 6, std430) readonly buffer Routes { uint routes[]; };
+
+#define WeightFragment coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define InputFragment coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+#define IntFragment coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+#define PLANES 2
+const uint ROWS = 64u, SLOTS = 32u, GROUPS = 2u;
+const uint WEIGHT_PITCH = GROUPS * 8u + 4u, INPUT_PITCH = GROUPS * 8u * PLANES + 4u;
+const uint PACK_WORDS = 2u + 8u * PLANES;
+
+shared uint codes[ROWS * WEIGHT_PITCH], inputs[SLOTS * INPUT_PITCH];
+shared vec2 scales[ROWS * GROUPS], params[SLOTS * GROUPS];
+shared uint slot_ids[SLOTS];
+shared int coords[256];
+
+uint weight_word(bool upper, uint i) {
+#ifdef GATE
+    if (upper) return up[i];
+#endif
+    return gate[i];
+}
+
+#ifdef Q6
+uint word_at(uint byte_index) {
+    uint i = byte_index / 4u;
+    if ((byte_index & 2u) == 0u) return gate[i];
+    return (gate[i] >> 16u) | (gate[i + 1u] << 16u);
+}
+uint weight_code(uint block, uint g, uint w) {
+    uint quarter = g % 4u;
+    uint lo = word_at(block + (g / 4u) * 64u + (quarter % 2u) * 32u + w * 4u);
+    uint hi = word_at(block + 128u + (g / 4u) * 32u + w * 4u);
+    uint q = ((lo >> (4u * (quarter / 2u))) & 0x0f0f0f0fu)
+           | (((hi >> (2u * quarter)) & 0x03030303u) << 4u);
+    uint bits = q ^ 0x20202020u;
+    return bits | ((bits & 0x20202020u) * 6u);
+}
+vec2 factors(uint block, uint g) {
+    uint at = block + 192u + 2u * g;
+    int pair = int(gate[at / 4u] >> (8u * (at % 4u)));
+    uint d = block + 208u;
+    return unpackHalf2x16(gate[d / 4u] >> (8u * (d % 4u))).x
+            * vec2(bitfieldExtract(pair, 0, 8), bitfieldExtract(pair, 8, 8));
+}
+#else
+vec2 factors(bool upper, uint block, uint g) {
+    uint shift = (g % 4u) * 8u;
+    uint scale = (weight_word(upper, block + 1u) >> shift) & 255u;
+    uint bias = (weight_word(upper, block + 2u) >> shift) & 255u;
+    if (g < 4u) { scale &= 63u; bias &= 63u; }
+    else {
+        uint both = weight_word(upper, block + 3u) >> shift;
+        scale = ((scale >> 6u) << 4u) | (both & 15u);
+        bias = ((bias >> 6u) << 4u) | ((both >> 4u) & 15u);
+    }
+    return unpackHalf2x16(weight_word(upper, block)) * vec2(scale, bias);
+}
+#endif
+
+void stage_weights(uint expert, uint first_group) {
+    for (uint i = gl_LocalInvocationIndex; i < ROWS * GROUPS * 4u; i += gl_WorkGroupSize.x) {
+        uint line = i / (GROUPS * 4u), g = (i / 4u) % GROUPS, w = (i % 4u) * 2u;
+        uint group = first_group + g;
+#ifdef GATE
+        bool upper = line >= 32u;
+        uint row = expert * matrix[0].y + gl_WorkGroupID.x * 32u + line % 32u;
+#else
+        bool upper = false;
+        uint row = expert * matrix[0].y + gl_WorkGroupID.x * ROWS + line;
+#endif
+        uint dst = line * WEIGHT_PITCH + g * 8u + w;
+        uint sub = group % 8u;
+#ifdef Q6
+        uint block = row * matrix[0].z + (group / 8u) * 210u;
+        codes[dst] = weight_code(block, sub, w);
+        codes[dst + 1u] = weight_code(block, sub, w + 1u);
+        if (w == 0u) scales[g * ROWS + line] = factors(block, sub);
+#else
+        uint block = row * (matrix[0].z / 4u) + (group / 8u) * 36u;
+        uint addr = block + 4u + (sub / 2u) * 8u + w;
+        uint shift = (sub % 2u) * 4u;
+        codes[dst] = (weight_word(upper, addr) >> shift) & 0x0f0f0f0fu;
+        codes[dst + 1u] = (weight_word(upper, addr + 1u) >> shift) & 0x0f0f0f0fu;
+        if (w == 0u) scales[g * ROWS + line] = factors(upper, block, sub);
+#endif
+    }
+}
+
+void stage_inputs(uint first_group) {
+    for (uint i = gl_LocalInvocationIndex; i < SLOTS * GROUPS * 4u; i += gl_WorkGroupSize.x) {
+        uint line = i / (GROUPS * 4u), g = (i / 4u) % GROUPS, w = (i % 4u) * 2u;
+        uint group = first_group + g;
+        uint slot = slot_ids[line];
+        // Padding can use row zero, since its products are never stored.
+        uint row = slot == 0xffffffffu ? 0u : slot;
+#ifdef GATE
+        row /= 8u;
+#endif
+        uint src = (row * (matrix[0].x / 32u) + group) * PACK_WORDS;
+        if (w == 0u) params[g * SLOTS + line] = uintBitsToFloat(uvec2(packed[src], packed[src + 1u]));
+        [[unroll]] for (uint p = 0u; p < PLANES; p++) {
+            uint dst = line * INPUT_PITCH + (g * PLANES + p) * 8u + w;
+            inputs[dst] = packed[src + 2u + p * 8u + w];
+            inputs[dst + 1u] = packed[src + 3u + p * 8u + w];
+        }
+    }
+}
+
+void main() {
+    uint tile = routes[0] + gl_WorkGroupID.y * (SLOTS + 1u);
+    uint expert = routes[tile] - 1u;
+    if (gl_LocalInvocationIndex < SLOTS) slot_ids[gl_LocalInvocationIndex] = routes[tile + 1u + gl_LocalInvocationIndex];
+    for (uint i = gl_LocalInvocationIndex; i < 256u; i += gl_WorkGroupSize.x) coords[i] = int(i);
+    barrier();
+    IntFragment coord;
+    coopMatLoad(coord, coords, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+#ifdef GATE
+    // A subgroup owns matching 16-row tiles from gate and up. Both bank
+    // products reuse each input fragment and the same input scales.
+    // Finish SwiGLU inside the subgroup while both output fragments are live.
+    float gate_sum[8], up_sum[8];
+    [[unroll]] for (uint e = 0u; e < 8u; e++) {
+        gate_sum[e] = 0.0;
+        up_sum[e] = 0.0;
+    }
+    uint row_base = (gl_SubgroupID % 2u) * 16u;
+    uint slot_base = (gl_SubgroupID / 2u) * 16u;
+    // The router pads every expert tile at the end. A missing first slot
+    // means that the entire 16-slot fragment can skip the multiply.
+    bool live = slot_base < SLOTS && slot_ids[slot_base] != 0xffffffffu;
+    for (uint block = 0u; block < matrix[0].x / 32u; block += GROUPS) {
+        stage_weights(expert, block);
+        stage_inputs(block);
+        barrier();
+        if (live) {
+            [[unroll]] for (uint g = 0u; g < GROUPS; g++) {
+                IntFragment gate_dot[PLANES], up_dot[PLANES];
+                [[unroll]] for (uint p = 0u; p < PLANES; p++) {
+                    gate_dot[p] = IntFragment(0);
+                    up_dot[p] = IntFragment(0);
+                }
+                [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                    WeightFragment a, a_up;
+                    coopMatLoad(a, codes, row_base * WEIGHT_PITCH + g * 8u + h * 4u, WEIGHT_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(a_up, codes, (row_base + ROWS / 2u) * WEIGHT_PITCH + g * 8u + h * 4u, WEIGHT_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint p = 0u; p < PLANES; p++) {
+                        InputFragment b;
+                        coopMatLoad(b, inputs, slot_base * INPUT_PITCH + (g * PLANES + p) * 8u + h * 4u, INPUT_PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                        gate_dot[p] = coopMatMulAdd(a, b, gate_dot[p]);
+                        up_dot[p] = coopMatMulAdd(a_up, b, up_dot[p]);
+                    }
+                }
+                [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                    if (e >= coord.length()) continue;
+                    uint rc = uint(coord[e]), weight = g * ROWS + row_base + rc / 16u;
+                    vec2 w = scales[weight], u = scales[weight + ROWS / 2u];
+                    vec2 x = params[g * SLOTS + slot_base + rc % 16u];
+                    float dg = float(gate_dot[0][e] * 256 + gate_dot[1][e]);
+                    float du = float(up_dot[0][e] * 256 + up_dot[1][e]);
+                    gate_sum[e] += w.x * (x.x * dg) - w.y * x.y;
+                    up_sum[e] += u.x * (x.x * du) - u.y * x.y;
+                }
+            }
+        }
+        barrier();
+    }
+    if (!live) return;
+    [[unroll]] for (uint e = 0u; e < 8u; e++) {
+        if (e >= coord.length()) continue;
+        uint rc = uint(coord[e]), slot = slot_ids[slot_base + rc % 16u];
+        if (slot != 0xffffffffu) {
+            float v = gate_sum[e];
+            result[slot * matrix[0].y + gl_WorkGroupID.x * (ROWS / 2u) + row_base + rc / 16u] =
+                (v / (1.0 + exp(-v))) * up_sum[e];
+        }
+    }
+#else
+    // Eight 16x16 fragments per group. Wave32 owns one and wave64 owns two.
+    float sums[2][8];
+    [[unroll]] for (uint t = 0u; t < 2u; t++)
+        [[unroll]] for (uint e = 0u; e < 8u; e++) sums[t][e] = 0.0;
+    for (uint block = 0u; block < matrix[0].x / 32u; block += GROUPS) {
+        stage_weights(expert, block);
+        stage_inputs(block);
+        barrier();
+        [[unroll]] for (uint t = 0u; t < 2u; t++) {
+            if (t * gl_NumSubgroups + gl_SubgroupID >= ROWS * SLOTS / 256u) continue;
+            uint tile_id = t * gl_NumSubgroups + gl_SubgroupID;
+            uint base = (tile_id % (ROWS / 16u)) * 16u;
+            uint slot_base = (tile_id / (ROWS / 16u)) * 16u;
+            if (slot_base != 0u && slot_ids[slot_base] == 0xffffffffu) continue;
+            [[unroll]] for (uint g = 0u; g < GROUPS; g++) {
+                IntFragment dot[PLANES];
+                [[unroll]] for (uint p = 0u; p < PLANES; p++) dot[p] = IntFragment(0);
+                [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                    WeightFragment a;
+                    coopMatLoad(a, codes, base * WEIGHT_PITCH + g * 8u + h * 4u, WEIGHT_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint p = 0u; p < PLANES; p++) {
+                        InputFragment b;
+                        coopMatLoad(b, inputs, slot_base * INPUT_PITCH + (g * PLANES + p) * 8u + h * 4u, INPUT_PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+#ifdef Q6
+                        dot[p] = coopMatMulAdd(a, b, IntFragment(0));
+#else
+                        dot[p] = coopMatMulAdd(a, b, dot[p]);
+#endif
+                    }
+#ifndef Q6
+                    if (h == 0u) continue;
+#endif
+                    [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                        if (e >= coord.length()) continue;
+                        uint rc = uint(coord[e]);
+                        vec2 w = scales[g * ROWS + base + rc / 16u];
+                        vec2 x = params[g * SLOTS + slot_base + rc % 16u];
+                        float d = float(dot[0][e] * 256 + dot[1][e]);
+#ifdef Q6
+                        sums[t][e] += w[h] * (x.x * d);
+#else
+                        sums[t][e] += w.x * (x.x * d) - w.y * x.y;
+#endif
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint t = 0u; t < 2u; t++) {
+        if (t * gl_NumSubgroups + gl_SubgroupID >= ROWS * SLOTS / 256u) continue;
+        uint tile_id = t * gl_NumSubgroups + gl_SubgroupID;
+        uint base = (tile_id % (ROWS / 16u)) * 16u;
+        uint slot_base = (tile_id / (ROWS / 16u)) * 16u;
+        if (slot_base != 0u && slot_ids[slot_base] == 0xffffffffu) continue;
+        [[unroll]] for (uint e = 0u; e < 8u; e++) {
+            if (e >= coord.length()) continue;
+            uint rc = uint(coord[e]), line = base + rc / 16u, col = slot_base + rc % 16u;
+            uint slot = slot_ids[col];
+            if (slot != 0xffffffffu)
+                result[slot * matrix[0].y + gl_WorkGroupID.x * ROWS + line] = sums[t][e] * picks[slot].weight;
+        }
+    }
+#endif
+}
