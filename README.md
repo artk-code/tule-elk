@@ -1,5 +1,7 @@
 # Tule Elk
 
+New inference engines. Rust when you need stability, C and asm when you need efficiency.
+
 <p align="center">
   <img src="tule-rust/docs/assets/tuleelk-mascot.png" width="640" alt="Tule Elk, a golden elk with cyan circuit antlers">
 </p>
